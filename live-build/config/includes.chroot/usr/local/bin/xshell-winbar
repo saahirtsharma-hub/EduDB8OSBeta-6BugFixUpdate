@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""xshell-winbar - window controls for EDUDB8OS apps (sway has no title bars).
+
+A slim bar along the bottom of the screen while an app is open:
+  Desktop | taskbar (one button per open app, click to switch or restore) | Minimize | Fullscreen | Close
+
+* Minimize sends the app to sway's scratchpad; its taskbar button brings it back.
+* Smaller turns the app into a movable, resizable window with a title bar at the top; Bigger restores it.
+* Fullscreen toggles real fullscreen (the bar hides itself). Press Super+F to leave it.
+* When an app is closed and nothing else is on screen, the desktop (workspace 1) comes back.
+
+The bar sets up its own sway rules at run time, so it works without editing ~/.config/sway/config.
+xshelld keeps it running. The pure logic is at the top so it can be tested without GTK.
+"""
+import json
+import subprocess
+import threading
+import time
+
+BAR_H = 44
+SCRATCH = "__i3_scratch"
+DESKTOP = 1
+
+
+def sway(*args, timeout=5):
+    try:
+        return subprocess.run(["swaymsg", *args], capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return None
+
+
+def sway_json(kind):
+    r = sway("-t", kind)
+    try:
+        return json.loads(r.stdout) if r and r.returncode == 0 else None
+    except ValueError:
+        return None
+
+
+def is_shell(pid):
+    """The shell UI, xshelld and this bar all have 'xshell' on their command line: never list those."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"xshell" in f.read()
+    except Exception:
+        return False
+
+
+def parse_windows(tree, shell_check=is_shell):
+    """Flatten swaymsg's tree into the app windows. 'hidden' = minimized (in the scratchpad)."""
+    out = []
+
+    def walk(n, ws):
+        if n.get("type") == "workspace":
+            ws = n.get("name", "")
+        wp = n.get("window_properties") or {}
+        if n.get("pid") and (n.get("app_id") or wp) and not shell_check(n["pid"]):
+            out.append({"id": n["id"], "pid": n["pid"], "name": n.get("app_id") or wp.get("class") or "app",
+                        "title": n.get("name") or "", "focused": bool(n.get("focused")), "hidden": ws == SCRATCH,
+                        "floating": n.get("type") == "floating_con"})
+        for k in (n.get("nodes") or []) + (n.get("floating_nodes") or []):
+            walk(k, ws)
+
+    walk(tree or {}, "")
+    return out
+
+
+def pick_target(wins, current):
+    """Which window the Minimize / Fullscreen / Close buttons act on: the focused app, else the last one used."""
+    vis = [w for w in wins if not w["hidden"]]
+    for w in vis:
+        if w["focused"]:
+            return w["id"]
+    if current in {w["id"] for w in vis}:
+        return current
+    return vis[0]["id"] if vis else None
+
+
+def should_go_home(wins):
+    """True when no app is left on screen (all closed, or only minimized ones remain)."""
+    return not any(not w["hidden"] for w in wins)
+
+
+def size_label(w):
+    """Text of the size button: a full-screen app can be made smaller, a small window can be made bigger."""
+    return "▣ Bigger" if w and w.get("floating") else "❐ Smaller"
+
+
+def label_for(w):
+    name = (w["title"] or w["name"]).strip() or w["name"]
+    name = name if len(name) <= 22 else name[:21] + "…"
+    return ("– " if w["hidden"] else "") + name
+
+
+def main():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    CSS = b"""
+    window { background-color: rgba(20,20,30,.92); }
+    button { background-image: none; background-color: rgba(255,255,255,.12); color: #fff; border: 0;
+             border-radius: 8px; box-shadow: none; padding: 4px 12px; font-weight: 600; font-size: 13px; }
+    button:hover { background-color: rgba(255,255,255,.25); }
+    button.cur { background-color: #2323ff; }
+    button.min { background-color: rgba(255,255,255,.06); font-style: italic; }
+    button.close { background-color: #ff3338; }
+    button:disabled { opacity: .4; }
+    """
+
+    class Bar(Gtk.Window):
+        def __init__(self):
+            super().__init__(title="xwinbar")
+            g = Gdk.Display.get_default().get_monitor(0).get_geometry()
+            self.W, self.H = g.width, g.height
+            self.target, self.sig, self.wins = None, None, []
+            self.set_decorated(False)
+            self.set_resizable(False)
+            self.set_default_size(self.W, BAR_H)
+            css = Gtk.CssProvider()
+            css.load_from_data(CSS)
+            Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            row.set_border_width(5)
+            self.add(row)
+            row.pack_start(self.button("⌂ Desktop", self.go_home), False, False, 0)
+            sc = Gtk.ScrolledWindow()
+            sc.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+            self.tasks = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            sc.add(self.tasks)
+            row.pack_start(sc, True, True, 0)
+            self.b_min = self.button("– Minimize", self.minimize)
+            self.b_size = self.button("❐ Smaller", self.toggle_size)
+            self.b_full = self.button("⛶ Fullscreen", self.fullscreen)
+            self.b_close = self.button("✕ Close", self.close_app, "close")
+            for b in (self.b_close, self.b_full, self.b_size, self.b_min):     # pack_end: first one ends up rightmost
+                row.pack_end(b, False, False, 0)
+            threading.Thread(target=self.listen, daemon=True).start()
+            GLib.timeout_add_seconds(15, lambda: (self.refresh(), True)[1])   # rare safety net; events do the real work
+            sway("gaps", "bottom", "all", "set", str(BAR_H))
+            self.refresh()
+
+        def button(self, text, cb, cls=None):
+            b = Gtk.Button(label=text)
+            if cls:
+                b.get_style_context().add_class(cls)
+            b.connect("clicked", lambda *_: cb())
+            return b
+
+        # ---- sway helpers ----
+        def place(self):
+            sway('[app_id="xwinbar"]', "resize", "set", "width", f"{self.W}", "px", "height", f"{BAR_H}", "px")
+            sway('[app_id="xwinbar"]', "move", "absolute", "position", "0", "px", f"{self.H - BAR_H}", "px")
+            return False
+
+        def cmd(self, wid, *c):
+            sway(f"[con_id={wid}]", *c)
+
+        # ---- actions ----
+        def go_home(self):
+            sway("workspace", "number", str(DESKTOP))
+
+        def minimize(self):
+            if self.target is None:
+                return
+            self.cmd(self.target, "move", "scratchpad")
+            GLib.timeout_add(250, lambda: (self.after_change(), False)[1])
+
+        def toggle_size(self):
+            cur = next((x for x in self.wins if x["id"] == self.target), None)
+            if not cur:
+                return
+            if cur["floating"]:
+                self.cmd(cur["id"], "floating", "disable")
+                self.cmd(cur["id"], "border", "none")
+            else:
+                self.cmd(cur["id"], "floating", "enable")
+                self.cmd(cur["id"], "resize", "set", "width", "70", "ppt", "height", "70", "ppt")
+                self.cmd(cur["id"], "move", "position", "center")
+                self.cmd(cur["id"], "border", "normal", "2")     # gives the window a title bar to drag
+            self.cmd(cur["id"], "focus")
+            GLib.timeout_add(250, lambda: (self.refresh(), False)[1])
+
+        def fullscreen(self):
+            if self.target is not None:
+                self.cmd(self.target, "fullscreen", "toggle")
+
+        def close_app(self):
+            if self.target is not None:
+                self.cmd(self.target, "kill")
+
+        def pick(self, w):
+            if w["hidden"]:                      # restore a minimized app
+                sway("workspace", "number", "2")
+                self.cmd(w["id"], "scratchpad", "show")
+                self.cmd(w["id"], "floating", "disable")
+            self.cmd(w["id"], "focus")
+            self.target = w["id"]
+
+        # ---- state ----
+        def after_change(self):
+            self.refresh()
+            if should_go_home(self.wins):
+                self.go_home()
+
+        def listen(self):
+            while True:
+                try:
+                    p = subprocess.Popen(["swaymsg", "-t", "subscribe", "-m", '["window","workspace"]'],
+                                         stdout=subprocess.PIPE, text=True)
+                    for line in p.stdout:
+                        try:
+                            ev = json.loads(line)
+                        except ValueError:
+                            continue
+                        GLib.idle_add(self.on_event, ev)
+                except Exception:
+                    pass
+                time.sleep(1)
+
+        def on_event(self, ev):
+            if "current" in ev or ev.get("change") in ("init", "focus"):   # workspace events: keep apps clear of the bar
+                sway("gaps", "bottom", "all", "set", str(BAR_H))
+            self.refresh()
+            if ev.get("change") == "close" and should_go_home(self.wins):
+                self.go_home()          # app closed: bring the desktop back
+            return False
+
+        def on_desktop(self):
+            ws = sway_json("get_workspaces") or []
+            return any(w.get("focused") and w.get("num") == DESKTOP for w in ws)
+
+        def refresh(self):
+            self.wins = parse_windows(sway_json("get_tree"))
+            self.target = pick_target(self.wins, self.target)
+            if self.on_desktop() or not self.wins:
+                if self.get_visible():
+                    self.hide()
+                return
+            sig = (tuple((w["id"], label_for(w), w["hidden"]) for w in self.wins), self.target)
+            if sig != self.sig:
+                self.sig = sig
+                for ch in self.tasks.get_children():
+                    self.tasks.remove(ch)
+                for w in self.wins:
+                    b = self.button(label_for(w), lambda w=w: self.pick(w), "min" if w["hidden"] else ("cur" if w["id"] == self.target else None))
+                    self.tasks.pack_start(b, False, False, 0)
+            for b in (self.b_min, self.b_size, self.b_full, self.b_close):
+                b.set_sensitive(self.target is not None)
+            self.b_size.set_label(size_label(next((x for x in self.wins if x["id"] == self.target), None)))
+            if not self.get_visible():
+                self.show_all()
+                GLib.timeout_add(300, self.place)
+            self.tasks.show_all()
+
+    GLib.set_prgname("xwinbar")
+    # Rules for the bar window and the leave-fullscreen key; harmless if repeated.
+    sway('for_window [app_id="xwinbar"] floating enable, sticky enable, border none')
+    sway("bindsym", "Mod4+f", "fullscreen", "toggle")
+    win = Bar()
+    win.connect("destroy", Gtk.main_quit)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

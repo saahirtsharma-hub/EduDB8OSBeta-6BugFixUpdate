@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+useradd --system --no-create-home --shell /usr/sbin/nologin xfceproxy || true
+systemctl enable xfceproxy.service
+install -D -m 644 /usr/share/xshell/skel/profile /etc/skel/.profile
+install -D -m 644 /usr/share/xshell/skel/sway-config /etc/skel/.config/sway/config
+chmod 0440 /etc/sudoers.d/xshell
+echo work > /etc/xfceproxy/mode
+sed -i 's/Debian GNU\/Linux/EDUDB8OS/g; s/Debian/EDUDB8OS/g' /etc/calamares/branding/*/branding.desc 2>/dev/null || true
+# Flathub for GNOME Software (needs the network at build time; if it is not reachable the store still works for Debian apps)
+flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || true

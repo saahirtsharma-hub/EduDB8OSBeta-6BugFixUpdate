@@ -1,0 +1,21 @@
+{
+  "policies": {
+    "Proxy": { "Mode": "manual", "Locked": true, "HTTPProxy": "127.0.0.1:8080", "UseHTTPProxyForAllProtocols": true, "Passthrough": "localhost,127.0.0.1" },
+    "Homepage": { "URL": "http://home.app.local/", "StartPage": "homepage" },
+    "DisableTelemetry": true,
+    "DisableDeveloperTools": true,
+    "BlockAboutConfig": true,
+    "BlockAboutProfiles": true,
+    "BlockAboutSupport": true,
+    "BlockAboutAddons": true,
+    "DisablePrivateBrowsing": true,
+    "DisableSafeMode": true,
+    "DisableProfileImport": true,
+    "DisableForgetButton": true,
+    "DisableFirefoxAccounts": true,
+    "PasswordManagerEnabled": false,
+    "DNSOverHTTPS": { "Enabled": false, "Locked": true },
+    "ExtensionSettings": { "*": { "installation_mode": "blocked" } },
+    "WebsiteFilter": { "Block": ["file:///*"] }
+  }
+}

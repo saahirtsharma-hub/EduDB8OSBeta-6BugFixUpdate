@@ -1,0 +1,15 @@
+// GNOME Software / KDE Discover run without a desktop password prompt here, so allow software
+// installs for the desktop user, but ONLY in Work Mode. In EDU Mode (or if the mode cannot be
+// read) every package-manager and Flatpak action is refused.
+polkit.addRule(function (action, subject) {
+    if (action.id.indexOf("org.freedesktop.packagekit.") === 0 || action.id.indexOf("org.freedesktop.Flatpak.") === 0) {
+        if (subject.isInGroup("sudo")) {
+            try {
+                if (polkit.spawn(["/bin/cat", "/etc/xfceproxy/mode"]).trim() === "work") {
+                    return polkit.Result.YES;
+                }
+            } catch (e) {}
+        }
+        return polkit.Result.NO;
+    }
+});

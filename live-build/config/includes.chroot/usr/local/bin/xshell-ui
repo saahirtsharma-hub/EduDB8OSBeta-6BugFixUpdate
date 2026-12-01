@@ -1,0 +1,1139 @@
+#!/usr/bin/env python3
+"""xshell-ui - the native (GTK) desktop shell for EDUDB8OS. It talks to the xshelld helper on 127.0.0.1."""
+import json, os, re, sys, threading, time, urllib.request
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk, Pango
+
+PORT = int(os.environ.get("XSHELL_PORT", "8081"))
+BASE = f"http://127.0.0.1:{PORT}"
+TOKFILE = os.environ.get("XSHELL_TOKEN", os.path.expanduser("~/.cache/xshell/token"))
+RED = "#ff3338"
+G = "linear-gradient(to right, #ff0f1f 0%, #2323ff 35%, #7f25ff 70%, #845040 100%)"
+WALLS = [G, "linear-gradient(to bottom right, #0f2027, #2c5364)", "linear-gradient(to bottom right, #ff512f, #dd2476)",
+         "linear-gradient(to bottom right, #134e5e, #71b280)", "linear-gradient(to bottom right, #0f0c29, #302b63, #24243e)"]
+SPECIAL = {"firefox": ("Firefox", "🦊"), "files": ("Files", "📁"), "foot": ("Terminal", ">_"), "store": ("App Store", "🛍"),
+           "tasks": ("Task Manager", "📊"), "settings": ("Settings", "⚙"), "notes": ("Notes", "📝"), "shot": ("Screenshot", "📸"),
+           "install": ("Install EDUDB8OS", "⭳"), "todo": ("To-Do", "✅"), "calc": ("Calculator", "🧮"),
+           "software": ("GNOME Software", "🛒")}
+WORK_WEB = [("Claude", "https://claude.ai"), ("Google", "https://www.google.com"), ("GitHub", "https://github.com"), ("Gmail", "https://mail.google.com"),
+            ("OneDrive", "https://onedrive.live.com"), ("Word", "https://word.cloud.microsoft"), ("Excel", "https://excel.cloud.microsoft"),
+            ("PowerPoint", "https://powerpoint.cloud.microsoft"), ("OneNote", "https://onenote.cloud.microsoft"), ("Outlook", "https://outlook.cloud.microsoft"),
+            ("Teams", "https://teams.cloud.microsoft"), ("Roblox", "https://www.roblox.com"), ("Gemini", "https://gemini.google.com"),
+            ("YouTube", "https://www.youtube.com"), ("My Webapps", "http://store.app.local/")]
+EDU_WEB = [("Scratch", "https://scratch.mit.edu"), ("PBS Kids", "https://pbskids.org"), ("Khan Academy", "https://www.khanacademy.org"),
+           ("Code.org", "https://code.org"), ("NatGeo Kids", "https://kids.nationalgeographic.com"), ("Wikipedia", "https://www.wikipedia.org")]
+WORK_PICKS = [("LibreOffice", "libreoffice"), ("VLC", "vlc"), ("GIMP", "gimp"), ("Thunderbird", "thunderbird"), ("Inkscape", "inkscape"),
+              ("Audacity", "audacity"), ("Chromium", "chromium")]
+EDU_PICKS = [("GCompris (learning games)", "gcompris-qt"), ("Tux Paint", "tuxpaint"), ("Tux Math", "tuxmath"), ("Tux Typing", "tuxtype"),
+             ("SuperTux (platform game)", "supertux")]
+DUP = re.compile(r"^(pcmanfm|firefox-esr|foot|footclient|foot-server)\.desktop$")
+SC = [1, 1, .87, .87, .75, .75, .6, .6]   # tiles shrink down the Apps menu, like the mockup
+V, HZ, CENTER, START, END = Gtk.Orientation.VERTICAL, Gtk.Orientation.HORIZONTAL, Gtk.Align.CENTER, Gtk.Align.START, Gtk.Align.END
+
+
+def api(path, **body):
+    for _ in range(2):
+        try:
+            with open(TOKFILE) as f:
+                tok = f.read().strip()
+            req = urllib.request.Request(BASE + path, json.dumps(body).encode(), {"X-Token": tok, "Origin": BASE, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=1800) as r:
+                return json.load(r)
+        except Exception:
+            time.sleep(0.5)
+    return {}
+
+
+def bg(fn, cb=None):
+    def run():
+        try:
+            r = fn()
+        except Exception:
+            r = None
+        if cb:
+            GLib.idle_add(lambda: (cb(r), False)[1])
+    threading.Thread(target=run, daemon=True).start()
+
+
+def box(o=V, sp=8):
+    return Gtk.Box(orientation=o, spacing=sp)
+
+
+def lab(t, cls=None, wrap=True):
+    l = Gtk.Label(label=t)
+    l.set_xalign(0)
+    l.set_line_wrap(wrap)
+    if cls:
+        l.get_style_context().add_class(cls)
+    return l
+
+
+def btn(t, cb, cls="wbtn"):
+    b = Gtk.Button(label=t)
+    for c in cls.split():
+        b.get_style_context().add_class(c)
+    b.connect("clicked", lambda *_: cb())
+    return b
+
+
+def entry(ph="", secret=False, cb=None):
+    e = Gtk.Entry()
+    e.set_placeholder_text(ph)
+    e.set_visibility(not secret)
+    if cb:
+        e.connect("activate", lambda *_: cb())
+    return e
+
+
+def scrolled(child, maxh):
+    s = Gtk.ScrolledWindow()
+    s.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    s.set_propagate_natural_height(True)
+    s.set_max_content_height(maxh)
+    s.add(child)
+    return s
+
+
+def clear(c):
+    for ch in c.get_children():
+        c.remove(ch)
+
+
+class Shell(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="EDUDB8OS")
+        self.info = {"name": "", "mode": "work", "live": False}
+        self.wall, self.page, self.ppw, self.mtarget, self.task_timer, self.deb_ids, self.upd = 0, "", "", "edu", None, {}, {}
+        g = Gdk.Display.get_default().get_monitor(0).get_geometry()
+        self.W, self.H = g.width, g.height
+        self.css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), self.css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        self.apply_css()
+        self.fullscreen()
+        if os.environ.get("XSHELL_SHOT"):   # test harness: no window manager on the virtual screen
+            self.set_default_size(self.W, self.H)
+        self.connect("destroy", Gtk.main_quit)
+        self.connect("key-press-event", lambda w, e: self.close_panel() if e.keyval == Gdk.KEY_Escape else None)
+        ov = Gtk.Overlay()
+        self.add(ov)
+        ov.add(box())
+        self.pages = Gtk.Stack()
+        ov.add_overlay(self.pages)
+        self.build_setup()
+        self.build_lock()
+        self.pages.add_named(box(), "desk")
+        # top-right bar and status line
+        top = box(HZ, 8)
+        top.set_halign(END)
+        top.set_valign(START)
+        top.set_margin_top(12)
+        top.set_margin_end(14)
+        self.edu_lbl = lab("", "chip", False)
+        self.modebtn = btn("Work Mode", self.ask_mode, "chip")
+        self.parentbtn = btn("Parent", lambda: self.open_panel("parent"), "chip")
+        for w in (self.edu_lbl, self.modebtn, self.parentbtn, btn("⏻ Shut Down", self.shut_down, "chip"),
+                  btn("⏻ Kill", lambda: bg(lambda: api("/api/kill")), "chip kill")):
+            top.pack_start(w, False, False, 0)
+        ov.add_overlay(top)
+        self.status = lab("", "msg", False)
+        self.status.set_halign(START)
+        self.status.set_valign(START)
+        self.status.set_margin_top(14)
+        self.status.set_margin_start(16)
+        ov.add_overlay(self.status)
+        # APPS button + panel
+        self.appsbtn = Gtk.Button(label="APPS\nClick\nHere")
+        self.appsbtn.get_style_context().add_class("apps")
+        self.appsbtn.get_child().set_justify(Gtk.Justification.CENTER)
+        self.appsbtn.set_halign(CENTER)
+        self.appsbtn.set_valign(END)
+        self.appsbtn.set_margin_bottom(40)
+        self.appsbtn.connect("clicked", lambda *_: self.open_panel("apps"))
+        ov.add_overlay(self.appsbtn)
+        self.panel = box()
+        self.panel.get_style_context().add_class("panel")
+        self.panel.set_halign(CENTER)
+        self.panel.set_valign(END)
+        self.panel.set_margin_bottom(170)
+        self.pst = Gtk.Stack()
+        self.panel.pack_start(self.pst, True, True, 0)
+        ov.add_overlay(self.panel)
+        mh = int(self.H * .6)
+        self.build_apps(mh)
+        self.build_store(mh)
+        self.build_tasks(mh)
+        self.build_settings(mh)
+        self.build_notes()
+        self.build_todo()
+        self.build_calc()
+        self.build_parent(mh)
+        self.build_mode()
+
+    # ---------- styling ----------
+    def apply_css(self):
+        h = self.H
+        css = f"""
+        window {{ background-image: {WALLS[self.wall]}; }}
+        label {{ color: #fff; }}
+        .clock {{ font-size: {int(h*.17)}px; font-weight: 800; color: {RED}; }}
+        .who {{ font-size: {int(h*.075)}px; font-weight: 800; color: #33b6a8; }}
+        .gbtn {{ background-image: {G}; color: #fff; border-radius: 16px; font-size: 22px; padding: 16px 40px; border: none; box-shadow: none; text-shadow: none; }}
+        .apps {{ background-image: none; background-color: {RED}; border-radius: 18px; border: none; box-shadow: none; padding: 14px 22px; }}
+        .apps label {{ color: #4a2bd9; font-size: 18px; }}
+        .panel {{ background-color: {RED}; border-radius: 18px; padding: 24px; }}
+        .tile {{ background-image: none; background-color: #000; border-radius: 20px; border: none; box-shadow: none; padding: 0; }}
+        .glyph {{ font-size: 26px; }} .cap {{ font-size: 10px; }}
+        .wbtn {{ background-image: none; background-color: #fff; border-radius: 10px; border: none; box-shadow: none; padding: 6px 14px; }}
+        .wbtn label {{ color: #000; font-weight: 600; }}
+        .chip {{ background-image: none; background-color: rgba(0,0,0,.6); border: 2px solid #000; border-radius: 10px; box-shadow: none; padding: 4px 12px; font-weight: 600; font-size: 13px; }}
+        .kill {{ background-color: #000; border-color: {RED}; }} .kill label {{ color: {RED}; }}
+        entry {{ background-color: #000; color: #fff; caret-color: #fff; border: none; border-radius: 12px; padding: 10px 12px; min-height: 24px; }}
+        textview, textview text {{ background-color: #000; color: #fff; }}
+        .h {{ font-size: 20px; font-weight: 700; }} .msg {{ font-size: 13px; }}
+        .wall {{ border-radius: 8px; border: 2px solid #fff; min-width: 44px; min-height: 30px; padding: 0; }}
+        """ + "".join(f".wall{i} {{ background-image: {w}; }}\n" for i, w in enumerate(WALLS))
+        self.css.load_from_data(css.encode())
+
+    # ---------- helpers ----------
+    def say(self, t, secs=6):
+        self.status.set_text(t)
+        if secs:
+            GLib.timeout_add_seconds(secs, lambda: (self.status.set_text("") if self.status.get_text() == t else None, False)[1])
+
+    def say_ts(self, t):
+        GLib.idle_add(lambda: (self.say(t, 0), False)[1])
+
+    def deb(self, key, fn):
+        if key in self.deb_ids:
+            GLib.source_remove(self.deb_ids[key])
+        self.deb_ids[key] = GLib.timeout_add(350, lambda: (fn(), False)[1])
+
+    def shut_down(self):
+        self.say("Shutting down… apps are closing and your work is being saved.")
+        bg(lambda: api("/api/shutdown"))
+
+    def go(self, page):
+        self.page = page
+        self.pages.set_visible_child_name(page)
+        self.close_panel()
+        desk = page == "desk"
+        self.appsbtn.set_visible(desk)
+        self.modebtn.set_visible(desk)
+        self.parentbtn.set_visible(desk)
+
+    def open_panel(self, name):
+        if self.panel.get_visible() and self.pst.get_visible_child_name() == name:
+            return self.close_panel()
+        self.pst.set_visible_child_name(name)
+        self.panel.show()
+        getattr(self, "on_" + name, lambda: None)()
+
+    def close_panel(self):
+        self.panel.hide()
+        self.ppw = ""
+
+    def apply_mode(self):
+        edu = self.info["mode"] == "edu"
+        self.modebtn.set_label("EDU Mode" if edu else "Work Mode")
+        self.parentbtn.set_label("Parent" if edu else "Limits")
+        self.parentbtn.set_visible(self.page == "desk")
+        self.edu_lbl.set_visible(edu)
+        self.edu_tick()
+        self.refresh_apps()
+
+    def edu_tick(self):
+        if self.info["mode"] == "edu":
+            bg(lambda: api("/api/edu"), lambda r: r and self.edu_lbl.set_text(
+                f"Bedtime: apps open again at {r.get('opens', '')}" if r.get("open") is False
+                else f"Firefox: {r['left']} min left today" if r.get("left") else "Firefox time is up for today"))
+        return True
+
+    # ---------- lock + setup ----------
+    def build_lock(self):
+        b = box(V, 0)
+        b.set_valign(START)
+        self.clock = lab("", "clock", False)
+        self.clock.set_halign(CENTER)
+        self.clock.set_margin_top(int(self.H * .05))
+        self.who = lab("", "who", False)
+        self.who.set_halign(CENTER)
+        self.who.set_margin_top(int(self.H * .07))
+        self.pwst = Gtk.Stack()
+        self.pwst.set_halign(CENTER)
+        self.pwst.set_margin_top(int(self.H * .05))
+        pb = btn("Enter Password", lambda: (self.pwst.set_visible_child_name("e"), self.pw.grab_focus()), "gbtn")
+        pb.set_size_request(max(360, int(self.W * .17)), 64)
+        self.pw = entry("Password", True, self.login)
+        self.pw.set_size_request(max(360, int(self.W * .17)), 60)
+        self.pwst.add_named(pb, "b")
+        self.pwst.add_named(self.pw, "e")
+        for w in (self.clock, self.who, self.pwst):
+            b.pack_start(w, False, False, 0)
+        self.pages.add_named(b, "lock")
+        self.tick()
+        GLib.timeout_add_seconds(10, self.tick)
+
+    def tick(self):
+        t = time.localtime()
+        self.clock.set_text(f"{t.tm_hour % 12 or 12}:{t.tm_min:02d}")
+        return True
+
+    def login(self):
+        pw = self.pw.get_text()
+        bg(lambda: api("/api/login", password=pw), lambda r: self.unlock() if r and r.get("ok") else (self.pw.set_text(""), self.pw.set_placeholder_text("Too many tries. Wait 5 minutes." if r and r.get("locked") else "Wrong password, try again")))
+
+    def unlock(self):
+        self.pw.set_text("")
+        self.pwst.set_visible_child_name("b")
+        self.go("desk")
+
+    def build_setup(self):
+        card = box(V, 8)
+        card.get_style_context().add_class("panel")
+        card.set_halign(CENTER)
+        card.set_valign(CENTER)
+        card.set_size_request(min(520, int(self.W * .9)), -1)
+        st = Gtk.Stack()
+        s1 = box(V, 8)
+        s1.pack_start(lab("Set up EDUDB8OS", "h"), False, False, 0)
+        s1.pack_start(lab("Choose the name and password you will sign in with, and a mode."), False, False, 0)
+        self.sn, self.sp, self.sc = entry("Your name"), entry("Password", True), entry("Confirm password", True)
+        for w in (self.sn, self.sp, self.sc):
+            s1.pack_start(w, False, False, 0)
+        self.r_work = Gtk.RadioButton.new_with_label_from_widget(None, "Work Mode: all productivity features, terminal and the full app store")
+        self.r_edu = Gtk.RadioButton.new_with_label_from_widget(self.r_work, "EDU Mode: for kids. Games and learning apps only, no terminal, Firefox limited to 45 minutes a day, approved websites only")
+        for r in (self.r_work, self.r_edu):
+            r.get_child().set_line_wrap(True)
+            s1.pack_start(r, False, False, 0)
+        self.m1 = lab("", "msg")
+        s1.pack_start(self.m1, False, False, 0)
+        s1.pack_start(btn("Continue", self.setup_next), False, False, 0)
+        s2 = box(V, 8)
+        s2.pack_start(lab("Choose your apps", "h"), False, False, 0)
+        s2.pack_start(lab("Picked apps install in the background and appear in the Apps menu."), False, False, 0)
+        self.picks = box(V, 4)
+        s2.pack_start(self.picks, False, False, 0)
+        self.m2 = lab("", "msg")
+        s2.pack_start(self.m2, False, False, 0)
+        s2.pack_start(btn("Finish setup", self.setup_done), False, False, 0)
+        st.add_named(s1, "1")
+        st.add_named(s2, "2")
+        self.setup_stack = st
+        card.pack_start(st, True, True, 0)
+        self.pages.add_named(card, "setup")
+
+    def setup_next(self):
+        if self.sp.get_text() != self.sc.get_text():
+            return self.m1.set_text("The passwords do not match.")
+        if not self.sn.get_text().strip() or len(self.sp.get_text()) < 4:
+            return self.m1.set_text("Enter a name and a password of 4 or more characters.")
+        clear(self.picks)
+        edu = self.r_edu.get_active()
+        for label, pkg in (EDU_PICKS if edu else WORK_PICKS):
+            c = Gtk.CheckButton(label=label)
+            c.set_active(edu)
+            c.pkg = pkg
+            self.picks.pack_start(c, False, False, 0)
+        self.picks.show_all()
+        self.setup_stack.set_visible_child_name("2")
+
+    def setup_done(self):
+        name, pw, mode = self.sn.get_text().strip(), self.sp.get_text(), "edu" if self.r_edu.get_active() else "work"
+        picks = [(c.get_label(), c.pkg) for c in self.picks.get_children() if c.get_active()]
+
+        def done(r):
+            if not (r and r.get("ok")):
+                return self.m2.set_text("Setup failed. Use a name with letters or numbers, and a password of 4 or more characters.")
+            self.info.update(name=name, mode=mode)
+            self.who.set_text(name)
+            self.sp.set_text("")
+            self.sc.set_text("")
+            self.go("lock")
+            self.apply_mode()
+            self.install_all(picks)
+        bg(lambda: api("/api/setup", name=name, password=pw, mode=mode), done)
+
+    def install_all(self, picks):
+        if not picks:
+            return
+
+        def run():
+            self.say_ts("Getting ready to install apps…")
+            api("/api/refresh")
+            for i, (label, pkg) in enumerate(picks, 1):
+                self.say_ts(f"Installing {label} ({i} of {len(picks)})…")
+                api("/api/install", pkg=pkg)
+                GLib.idle_add(lambda: (self.refresh_apps(), False)[1])
+            self.say_ts("Apps installed. Open the Apps menu to find them.")
+        threading.Thread(target=run, daemon=True).start()
+
+    # ---------- apps menu ----------
+    def build_apps(self, mh):
+        self.apps_box = box(V, 12)
+        self.pst.add_named(scrolled(self.apps_box, mh), "apps")
+
+    def refresh_apps(self):
+        edu = self.info["mode"] == "edu"
+        order = ["firefox", "files"] + ([] if edu else ["foot"]) + ["store"] + ([] if edu else ["software"]) + ["tasks", "settings", "todo", "calc"] + ([] if edu else ["notes", "shot"])
+        if self.info.get("live") and not edu:
+            order.append("install")
+        sp = [{"name": SPECIAL[k][0], "glyph": SPECIAL[k][1], "act": k} for k in order]
+        web = [{"name": n, "url": u} for n, u in (EDU_WEB if edu else WORK_WEB)]
+
+        def fill(r):
+            apps = [a for a in (r if isinstance(r, list) else []) if not DUP.match(a["id"])]
+            entries = sp + apps + web
+            clear(self.apps_box)
+            for i in range(0, len(entries), 4):
+                s = SC[min(i // 4, 7)]
+                row = box(HZ, 12)
+                row.set_halign(CENTER)
+                for e in entries[i:i + 4]:
+                    row.pack_start(self.tile(e, s), False, False, 0)
+                self.apps_box.pack_start(row, False, False, 0)
+            self.apps_box.show_all()
+        bg(lambda: api("/api/apps"), fill)
+
+    def tile(self, e, s):
+        w, h = int(83 * s), int(109 * s)
+        b = Gtk.Button()
+        b.get_style_context().add_class("tile")
+        b.set_size_request(w, h)
+        v = box(V, 2)
+        v.set_valign(CENTER)
+        g = lab(e.get("glyph") or e["name"][:1], "glyph", False)
+        g.set_halign(CENTER)
+        v.pack_start(g, False, False, 0)
+        if s >= .87:
+            c = lab(e["name"], "cap", False)
+            c.set_ellipsize(Pango.EllipsizeMode.END)
+            c.set_max_width_chars(10)
+            c.set_halign(CENTER)
+            v.pack_start(c, False, False, 0)
+        b.add(v)
+        b.set_tooltip_text(e["name"])
+        b.connect("clicked", lambda *_: self.launch(e))
+        b.connect("enter-notify-event", lambda *_: b.set_size_request(83, 109))
+        b.connect("leave-notify-event", lambda *_: b.set_size_request(w, h))
+        return b
+
+    def launch(self, e):
+        if "act" in e:
+            return self.act(e["act"])
+        self.close_panel()
+        body = {"id": e["id"]} if "id" in e else {"url": e["url"]}
+        bg(lambda: api("/api/launch", **body), lambda r: r and r.get("msg") and self.say(r["msg"]))
+
+    def act(self, t):
+        if t in ("store", "tasks", "settings", "notes", "todo", "calc"):
+            return self.open_panel(t)
+        self.close_panel()
+        if t == "shot":
+            return bg(lambda: api("/api/screenshot"), lambda r: self.say("Screenshot saved in Pictures." if r and r.get("ok") else "Screenshot failed."))
+        body = {"cmd": t} if t in ("foot", "files", "install", "software") else {"url": ""}
+        bg(lambda: api("/api/launch", **body), lambda r: r and r.get("msg") and self.say(r["msg"]))
+
+    # ---------- app store ----------
+    def build_store(self, mh):
+        b = box(V, 8)
+        b.pack_start(lab("App Store", "h"), False, False, 0)
+        self.sq = entry("Search apps and press Enter", False, self.search)
+        b.pack_start(self.sq, False, False, 0)
+        bar = box(HZ, 8)
+        bar.pack_start(btn("Browse apps", self.load_catalog), False, False, 0)
+        bar.pack_start(btn("Install a .deb file", self.show_debs), False, False, 0)
+        b.pack_start(bar, False, False, 0)
+        self.sres = box(V, 6)
+        b.pack_start(scrolled(self.sres, int(mh * .7)), False, False, 0)
+        self.updated_lists = False
+        self.pst.add_named(b, "store")
+
+    def on_store(self):
+        edu = self.info["mode"] == "edu"
+        self.sq.set_placeholder_text("Search kids apps" if edu else "Search apps and press Enter")
+        if not self.updated_lists:
+            self.updated_lists = True
+            clear(self.sres)
+            self.sres.pack_start(lab("Updating package lists…", "msg"), False, False, 0)
+            self.sres.show_all()
+            bg(lambda: api("/api/refresh"), lambda r: self.load_catalog())
+        elif not self.sq.get_text():
+            self.load_catalog()
+        self.sq.grab_focus()
+
+    def load_catalog(self):
+        self.sq.set_text("")
+        bg(lambda: api("/api/catalog"), self.show_catalog)
+
+    def show_catalog(self, r):
+        clear(self.sres)
+        edu = self.info["mode"] == "edu"
+        for cat in (r if isinstance(r, list) else []):
+            self.sres.pack_start(lab(cat["name"], "h"), False, False, 0)
+            for p in cat["apps"]:
+                row = box(HZ, 8)
+                row.pack_start(lab(p["desc"], "msg"), True, True, 0)
+                if p["installed"]:
+                    if not edu:
+                        row.pack_end(btn("Remove", lambda n=p["name"]: self.remove_one(n)), False, False, 0)
+                    row.pack_end(lab("Installed", "msg"), False, False, 6)
+                else:
+                    b = Gtk.Button(label="Install")
+                    b.get_style_context().add_class("wbtn")
+                    b.connect("clicked", lambda w, n=p["name"]: self.install_one(w, n))
+                    row.pack_end(b, False, False, 0)
+                self.sres.pack_start(row, False, False, 0)
+        if not r:
+            self.sres.pack_start(lab("Nothing to show. Use search, or ask a parent if installs are turned off.", "msg"), False, False, 0)
+        self.sres.show_all()
+
+    def remove_one(self, name):
+        self.say(f"Removing {name}…")
+        bg(lambda: api("/api/uninstall", pkg=name), lambda r: (self.say("Removed." if r and r.get("ok") else "Could not remove it."), self.load_catalog(), self.refresh_apps()))
+
+    def search(self):
+        q = self.sq.get_text()
+        bg(lambda: api("/api/search", q=q), self.show_results)
+
+    def show_results(self, r):
+        clear(self.sres)
+        r = r if isinstance(r, list) else []
+        for p in r:
+            row = box(HZ, 8)
+            row.pack_start(lab(f"{p['name']}\n{p['desc']}", "msg"), True, True, 0)
+            b = Gtk.Button(label="Install")
+            b.get_style_context().add_class("wbtn")
+            b.connect("clicked", lambda w, n=p["name"]: self.install_one(w, n))
+            row.pack_end(b, False, False, 0)
+            self.sres.pack_start(row, False, False, 0)
+        if not r:
+            self.sres.pack_start(lab("No apps found.", "msg"), False, False, 0)
+        self.sres.show_all()
+
+    def install_one(self, w, name):
+        w.set_label("Installing…")
+        w.set_sensitive(False)
+        bg(lambda: api("/api/install", pkg=name), lambda r: (w.set_label("Installed" if r and r.get("ok") else "Failed"), self.refresh_apps()))
+
+    # ---------- install a .deb file ----------
+    def show_debs(self):
+        clear(self.sres)
+        self.sres.pack_start(lab("Looking for .deb files in Downloads, Desktop and your home folder…", "msg"), False, False, 0)
+        self.sres.show_all()
+        bg(lambda: api("/api/deb/list"), self.show_deb_list)
+
+    def show_deb_list(self, r):
+        clear(self.sres)
+        r = r if isinstance(r, list) else []
+        self.sres.pack_start(lab("Save a .deb file to your Downloads folder, then pick it here.", "msg"), False, False, 0)
+        for x in r:
+            row = box(V, 4)
+            top = box(HZ, 8)
+            top.pack_start(lab(f"{x['name']}  ({x['mb']} MB)", "msg"), True, True, 0)
+            top.pack_end(btn("Install", lambda p=x["path"], row=row: self.deb_review(p, row)), False, False, 0)
+            row.pack_start(top, False, False, 0)
+            self.sres.pack_start(row, False, False, 0)
+        if not r:
+            self.sres.pack_start(lab("No .deb files found.", "msg"), False, False, 0)
+        self.sres.show_all()
+
+    def deb_review(self, path, row):
+        bg(lambda: api("/api/deb/info", path=path), lambda i: self.deb_confirm(path, row, i))
+
+    def deb_confirm(self, path, row, i):
+        if not (i and i.get("ok")):
+            return self.say("That is not a valid .deb file.")
+        if not i.get("arch_ok"):
+            return self.say(f"This package is for {i['arch']}, but this computer is {i['native']}.")
+        old = getattr(row, "conf", None)
+        if old:
+            row.remove(old)
+        conf = box(V, 6)
+        row.conf = conf
+        conf.pack_start(lab(f"Install {i['package']} {i['version']}?\n{i['desc']}\nOnly install files from sources you trust. "
+                            "A .deb can change anything on this computer.", "msg"), False, False, 0)
+        pw = entry("Parent password", True) if self.info["mode"] == "edu" else None
+        if pw:
+            conf.pack_start(pw, False, False, 0)
+        status = lab("", "msg")
+        yes = btn("Yes, install", lambda: self.deb_do(path, pw, yes, status))
+        for w in (status, yes, btn("Cancel", self.show_debs)):
+            conf.pack_start(w, False, False, 0)
+        row.pack_start(conf, False, False, 0)
+        row.show_all()
+
+    def deb_do(self, path, pw, yes, status):
+        yes.set_sensitive(False)
+        status.set_text("Installing… this can take a few minutes.")
+        body = {"path": path}
+        if pw:
+            body["password"] = pw.get_text()
+
+        def done(r):
+            ok = bool(r and r.get("ok"))
+            status.set_text("Installed." if ok else ("Too many wrong tries. Please wait 5 minutes." if r and r.get("locked") else (r or {}).get("msg") or "The install failed."))
+            yes.set_sensitive(not ok)
+            if ok:
+                self.refresh_apps()
+        bg(lambda: api("/api/deb/install", **body), done)
+
+    # ---------- task manager ----------
+    def build_tasks(self, mh):
+        b = box(V, 8)
+        b.pack_start(lab("Task Manager", "h"), False, False, 0)
+        self.tsum = lab("", "msg")
+        b.pack_start(self.tsum, False, False, 0)
+        self.trows = Gtk.Grid(column_spacing=14, row_spacing=6)
+        b.pack_start(scrolled(self.trows, int(mh * .7)), False, False, 0)
+        self.pst.add_named(b, "tasks")
+
+    def on_tasks(self):
+        self.tasks_tick()
+        if not self.task_timer:
+            self.task_timer = GLib.timeout_add(2000, self.tasks_tick)
+
+    def tasks_tick(self):
+        if not (self.panel.get_visible() and self.pst.get_visible_child_name() == "tasks"):
+            self.task_timer = None
+            return False
+        bg(lambda: api("/api/tasks"), self.show_tasks)
+        return True
+
+    def show_tasks(self, r):
+        if not r or "rows" not in r:
+            return
+        self.tsum.set_text(f"CPU {r['cpu']}%   Memory {r['used']} of {r['total']} MB")
+        clear(self.trows)
+        for i, p in enumerate(r["rows"]):
+            n = lab(p["name"], None, False)
+            n.set_max_width_chars(22)
+            n.set_ellipsize(Pango.EllipsizeMode.END)
+            self.trows.attach(n, 0, i, 1, 1)
+            col = 1
+            if not r["edu"]:
+                self.trows.attach(lab(f"{p['cpu']}%", None, False), 1, i, 1, 1)
+                col = 2
+            self.trows.attach(lab(f"{p['mem']} MB", None, False), col, i, 1, 1)
+            if not p["locked"]:
+                self.trows.attach(btn("End", lambda pid=p["pid"]: bg(lambda: api("/api/tasks/end", pid=pid))), col + 1, i, 1, 1)
+        if not r["rows"]:
+            self.trows.attach(lab("No open apps.", None, False), 0, 0, 1, 1)
+        self.trows.show_all()
+
+    # ---------- settings (mode toggle needs the password every time) ----------
+    def build_settings(self, mh):
+        b = box(V, 10)
+        b.pack_start(lab("Settings", "h"), False, False, 0)
+        self.set_mode_lbl = lab("", None)
+        b.pack_start(self.set_mode_lbl, False, False, 0)
+        self.set_mode_btn = btn("", self.ask_mode)
+        b.pack_start(self.set_mode_btn, False, False, 0)
+        b.pack_start(lab("Wi-Fi"), False, False, 0)
+        self.wifi_c = Gtk.ComboBoxText()
+        self.wifi_pw = entry("Wi-Fi password (if any)", True)
+        b.pack_start(self.wifi_c, False, False, 0)
+        b.pack_start(self.wifi_pw, False, False, 0)
+        b.pack_start(btn("Connect", self.wifi_connect), False, False, 0)
+        self.vol = Gtk.Scale.new_with_range(HZ, 0, 100, 1)
+        self.bri = Gtk.Scale.new_with_range(HZ, 5, 100, 1)
+        for lbl, sc, url in (("Sound", self.vol, "/api/volume"), ("Brightness", self.bri, "/api/brightness")):
+            sc.set_draw_value(False)
+            sc.connect("value-changed", lambda s, u=url: None if getattr(self, "_loading", False) else self.deb(u, lambda: bg(lambda: api(u, set=int(s.get_value())))))
+            b.pack_start(lab(lbl), False, False, 0)
+            b.pack_start(sc, False, False, 0)
+        b.pack_start(lab("Wallpaper"), False, False, 0)
+        wr = box(HZ, 6)
+        for i in range(len(WALLS)):
+            w = Gtk.Button()
+            w.get_style_context().add_class("wall")
+            w.get_style_context().add_class(f"wall{i}")
+            w.connect("clicked", lambda _w, i=i: self.set_wall(i))
+            wr.pack_start(w, False, False, 0)
+        b.pack_start(wr, False, False, 0)
+        self.upd_lbl = lab("", "msg")
+        b.pack_start(self.upd_lbl, False, False, 0)
+        self.upd_btn = btn("Check for updates", self.update_click)
+        b.pack_start(self.upd_btn, False, False, 0)
+        self.pst.add_named(scrolled(b, int(mh * .85)), "settings")
+
+    def on_settings(self):
+        other = "EDU" if self.info["mode"] == "work" else "Work"
+        self.set_mode_lbl.set_text(f"Current mode: {'EDU' if self.info['mode'] == 'edu' else 'Work'} Mode")
+        self.set_mode_btn.set_label(f"Switch to {other} Mode (asks for your password)")
+
+        def fill(t):
+            vol, bri, wifi, upd = t
+            self._loading = True
+            for sc, r in ((self.vol, vol), (self.bri, bri)):
+                v = r.get("value") if isinstance(r, dict) else None
+                sc.set_sensitive(v is not None)
+                if v is not None:
+                    sc.set_value(v)
+            self._loading = False
+            self.wifi_c.remove_all()
+            for n in (wifi if isinstance(wifi, list) else []):
+                self.wifi_c.append_text(n["ssid"])
+            self.wifi_c.set_active(0)
+            self.show_upd(upd)
+        bg(lambda: (api("/api/volume"), api("/api/brightness"), api("/api/wifi/list"), api("/api/update/check")), lambda t: t and fill(t))
+
+    def wifi_connect(self):
+        ssid, pw = self.wifi_c.get_active_text(), self.wifi_pw.get_text()
+        if ssid:
+            bg(lambda: api("/api/wifi/connect", ssid=ssid, password=pw), lambda r: self.say(f"Connected to {ssid}" if r and r.get("ok") else "Could not connect. Check the password."))
+
+    def set_wall(self, i):
+        self.wall = i
+        self.apply_css()
+        bg(lambda: api("/api/prefs/set", wallpaper=i))
+
+    def show_upd(self, r):
+        self.upd = r if isinstance(r, dict) else {}
+        if self.upd.get("available"):
+            self.upd_lbl.set_text(f"Update available: version {self.upd['remote']} (you have {self.upd['local']})")
+            self.upd_btn.set_label("Install update")
+        elif self.upd.get("remote") is None and "local" in self.upd:
+            self.upd_lbl.set_text(f"Version {self.upd['local']}. Could not reach updates. Is the repo public?")
+            self.upd_btn.set_label("Check for updates")
+        else:
+            self.upd_lbl.set_text(f"Version {self.upd.get('local', '?')}. You are up to date.")
+            self.upd_btn.set_label("Check for updates")
+
+    def update_click(self):
+        if not self.upd.get("available"):
+            return bg(lambda: api("/api/update/check"), self.show_upd)
+        self.say("Downloading update…", 0)
+
+        def done(r):
+            if r and r.get("ok"):
+                self.say("Updated. Restarting the shell…", 0)
+                GLib.timeout_add_seconds(2, self.restart)
+            else:
+                self.say((r or {}).get("msg", "Update failed."))
+        bg(lambda: api("/api/update/install"), done)
+
+    def restart(self):
+        def wait():
+            for _ in range(40):
+                try:
+                    urllib.request.urlopen(BASE + "/health", timeout=1)
+                    break
+                except Exception:
+                    time.sleep(0.5)
+            GLib.idle_add(lambda: os.execv(sys.executable, [sys.executable] + sys.argv))
+        threading.Thread(target=wait, daemon=True).start()
+        return False
+
+    # ---------- switch mode: password every time ----------
+    def build_mode(self):
+        b = box(V, 8)
+        self.mhead = lab("", "h")
+        b.pack_start(self.mhead, False, False, 0)
+        b.pack_start(lab("Enter the admin password to switch. It is asked every time."), False, False, 0)
+        self.mpw = entry("Admin password", True, self.mode_go)
+        b.pack_start(self.mpw, False, False, 0)
+        self.mmsg = lab("", "msg")
+        b.pack_start(self.mmsg, False, False, 0)
+        row = box(HZ, 8)
+        row.pack_start(btn("Switch", self.mode_go), False, False, 0)
+        row.pack_start(btn("Cancel", self.close_panel), False, False, 0)
+        b.pack_start(row, False, False, 0)
+        self.pst.add_named(b, "mode")
+
+    def ask_mode(self):
+        self.mtarget = "edu" if self.info["mode"] == "work" else "work"
+        self.mhead.set_text(f"Switch to {'EDU' if self.mtarget == 'edu' else 'Work'} Mode")
+        self.mpw.set_text("")
+        self.mmsg.set_text("")
+        self.open_panel("mode")
+        self.mpw.grab_focus()
+
+    def mode_go(self):
+        pw, target = self.mpw.get_text(), self.mtarget
+        self.mpw.set_text("")
+
+        def done(r):
+            if not (r and r.get("ok")):
+                return self.mmsg.set_text("Too many wrong tries. Please wait 5 minutes." if r and r.get("locked") else "Wrong password.")
+            self.info["mode"] = target
+            self.close_panel()
+            self.apply_mode()
+            self.say(f"Switched to {'EDU' if target == 'edu' else 'Work'} Mode.")
+        bg(lambda: api("/api/mode", mode=target, password=pw), done)
+
+    # ---------- notes ----------
+    def build_notes(self):
+        b = box(V, 8)
+        b.pack_start(lab("Notes", "h"), False, False, 0)
+        self.tv = Gtk.TextView()
+        self.tv.set_wrap_mode(Gtk.WrapMode.WORD)
+        self.tv.set_size_request(400, 220)
+        self.nbuf = self.tv.get_buffer()
+        self.nbuf.connect("changed", lambda *_: None if getattr(self, "_nload", False) else self.deb("notes", self.save_notes))
+        b.pack_start(self.tv, False, False, 0)
+        self.pst.add_named(b, "notes")
+
+    def on_notes(self):
+        def fill(r):
+            self._nload = True
+            self.nbuf.set_text((r or {}).get("text", ""))
+            self._nload = False
+        bg(lambda: api("/api/notes"), fill)
+
+    def save_notes(self):
+        t = self.nbuf.get_text(self.nbuf.get_start_iter(), self.nbuf.get_end_iter(), False)
+        bg(lambda: api("/api/notes/save", text=t))
+
+    # ---------- to-do list ----------
+    def build_todo(self):
+        b = box(V, 8)
+        b.pack_start(lab("To-Do", "h"), False, False, 0)
+        self.tnew = entry("Add a task and press Enter", False, self.todo_add)
+        b.pack_start(self.tnew, False, False, 0)
+        self.tbox = box(V, 4)
+        b.pack_start(scrolled(self.tbox, 260), False, False, 0)
+        b.pack_start(btn("Clear finished tasks", self.todo_clear), False, False, 0)
+        self.todos = []
+        self.pst.add_named(b, "todo")
+
+    def on_todo(self):
+        def fill(r):
+            self.todos = (r or {}).get("items", [])
+            self.todo_draw()
+        bg(lambda: api("/api/todos"), fill)
+        self.tnew.grab_focus()
+
+    def todo_draw(self):
+        clear(self.tbox)
+        for i, t in enumerate(self.todos):
+            row = box(HZ, 6)
+            c = Gtk.CheckButton()
+            lb = Gtk.Label()
+            lb.set_xalign(0)
+            lb.set_line_wrap(True)
+            lb.set_markup(("<s>%s</s>" if t["done"] else "%s") % GLib.markup_escape_text(t["text"]))
+            c.add(lb)
+            c.set_active(t["done"])
+            c.connect("toggled", lambda w, i=i: self.todo_set(i, w.get_active()))
+            row.pack_start(c, True, True, 0)
+            row.pack_end(btn("✕", lambda i=i: self.todo_del(i)), False, False, 0)
+            self.tbox.pack_start(row, False, False, 0)
+        if not self.todos:
+            self.tbox.pack_start(lab("Nothing to do. Add a task above.", "msg"), False, False, 0)
+        self.tbox.show_all()
+
+    def todo_save(self):
+        items = list(self.todos)
+        bg(lambda: api("/api/todos/save", items=items))
+
+    def todo_add(self):
+        t = self.tnew.get_text().strip()
+        if t:
+            self.todos.append({"text": t, "done": False})
+            self.tnew.set_text("")
+            self.todo_draw()
+            self.todo_save()
+
+    def todo_set(self, i, done):
+        if i < len(self.todos) and self.todos[i]["done"] != done:
+            self.todos[i]["done"] = done
+            self.todo_draw()
+            self.todo_save()
+
+    def todo_del(self, i):
+        if i < len(self.todos):
+            del self.todos[i]
+            self.todo_draw()
+            self.todo_save()
+
+    def todo_clear(self):
+        self.todos = [t for t in self.todos if not t["done"]]
+        self.todo_draw()
+        self.todo_save()
+
+    # ---------- calculator ----------
+    def build_calc(self):
+        b = box(V, 8)
+        b.pack_start(lab("Calculator", "h"), False, False, 0)
+        b.pack_start(lab("Type a sum like (12 + 8) * 3 or sqrt(81) and press Enter. Use ^ for powers.", "msg"), False, False, 0)
+        self.cin = entry("e.g. 15% is 0.15 * 80", False, self.calc_go)
+        b.pack_start(self.cin, False, False, 0)
+        self.cres = lab("", "h")
+        b.pack_start(self.cres, False, False, 0)
+        self.chist = box(V, 2)
+        b.pack_start(self.chist, False, False, 0)
+        self.chistory = []
+        self.pst.add_named(b, "calc")
+
+    def on_calc(self):
+        self.cin.grab_focus()
+
+    def calc_go(self):
+        expr = self.cin.get_text()
+
+        def done(r):
+            if r and r.get("ok"):
+                self.cres.set_text("= " + r["result"])
+                self.chistory = ([f"{expr.strip()} = {r['result']}"] + self.chistory)[:8]
+                clear(self.chist)
+                for h in self.chistory:
+                    self.chist.pack_start(lab(h, "msg", False), False, False, 0)
+                self.chist.show_all()
+                self.cin.set_text(r["result"])
+                self.cin.set_position(-1)
+            else:
+                self.cres.set_text("That is not a sum I can do.")
+        bg(lambda: api("/api/calc", expr=expr), done)
+
+    # ---------- parent controls (EDU) ----------
+    def build_parent(self, mh):
+        b = box(V, 8)
+        self.ptitle = lab("Parent controls", "h")
+        b.pack_start(self.ptitle, False, False, 0)
+        self.pgate = box(V, 8)
+        self.ppwe = entry("Admin password", True, self.parent_unlock)
+        self.pmsg = lab("", "msg")
+        for w in (lab("Enter the admin password."), self.ppwe, self.pmsg, btn("Unlock", self.parent_unlock)):
+            self.pgate.pack_start(w, False, False, 0)
+        self.pbody = box(V, 8)
+        b.pack_start(self.pgate, False, False, 0)
+        b.pack_start(scrolled(self.pbody, int(mh * .7)), False, False, 0)
+        self.pst.add_named(b, "parent")
+
+    def on_parent(self):
+        self.ppw, self.ptab, self.pact = "", 0, None
+        self.ptitle.set_text("Parent controls" if self.info["mode"] == "edu" else "App time limits")
+        self.ppwe.set_text("")
+        self.pmsg.set_text("")
+        self.pgate.show_all()
+        clear(self.pbody)
+        self.ppwe.grab_focus()
+
+    def pcall(self, action, value=None, cb=None):
+        pw = self.ppw
+        bg(lambda: api("/api/parent", password=pw, action=action, value=value), cb)
+
+    def parent_unlock(self):
+        self.ppw = self.ppwe.get_text()
+        self.ppwe.set_text("")
+
+        def done(r):
+            if not (r and r.get("ok")):
+                self.ppw = ""
+                return self.pmsg.set_text("Too many wrong tries. Please wait 5 minutes." if r and r.get("locked") else "Wrong password.")
+            self.pgate.hide()
+            self.pact = r.get("activity")
+            self.parent_show(r)
+
+        def done_work(r):
+            if not (r and r.get("ok")):
+                self.ppw = ""
+                return self.pmsg.set_text("Too many wrong tries. Please wait 5 minutes." if r and r.get("locked") else "Wrong password.")
+            self.pgate.hide()
+            self.work_show(r)
+        if self.info["mode"] == "work":
+            pw = self.ppw
+            return bg(lambda: api("/api/applimits", password=pw, action="get"), done_work)
+        self.pcall("activity", None, done)
+
+    def prow(self, text, on_remove=None, cls=None):
+        row = box(HZ, 8)
+        row.pack_start(lab(text, cls, False), True, True, 0)
+        if on_remove:
+            row.pack_end(btn("Remove", on_remove), False, False, 0)
+        return row
+
+    def parent_show(self, r):
+        clear(self.pbody)
+        nb = Gtk.Notebook()
+        for page, title in ((self.ptab_time(r), "Time"), (self.ptab_sites(r), "Websites"),
+                            (self.ptab_apps(r), "Apps"), (self.ptab_limits(r["applimits"], lambda a, v: self.pcall(a, v, self.parent_after)), "App limits"),
+                            (self.ptab_activity(r), "Activity")):
+            nb.append_page(page, Gtk.Label(label=title))
+        nb.connect("switch-page", lambda n, p, i: setattr(self, "ptab", i))
+        self.pbody.pack_start(nb, False, False, 0)
+        self.pbody.show_all()
+        nb.set_current_page(getattr(self, "ptab", 0))
+
+    def ptab_time(self, r):
+        b = box(V, 8)
+        b.set_border_width(8)
+        extra = f" (includes {r['bonus']} extra minutes)" if r.get("bonus") else ""
+        b.pack_start(lab(f"Today: {r['used']} of {r['limit']} minutes of Firefox used{extra}."), False, False, 0)
+        row = box(HZ, 8)
+        spins = {}
+        for key, text in (("weekday", "Mon to Fri"), ("weekend", "Sat and Sun")):
+            col = box(V, 4)
+            spins[key] = Gtk.SpinButton.new_with_range(0, 300, 5)
+            spins[key].set_value(r[f"limit_{key}"])
+            col.pack_start(lab(f"Daily Firefox minutes, {text}"), False, False, 0)
+            col.pack_start(spins[key], False, False, 0)
+            row.pack_start(col, True, True, 0)
+        b.pack_start(row, False, False, 0)
+        b.pack_start(btn("Save time limits", lambda: self.pcall("limits", {k: v.get_value_as_int() for k, v in spins.items()}, self.parent_after)), False, False, 0)
+        ex = box(HZ, 8)
+        ex.pack_start(lab("Extra time for today only:"), False, False, 0)
+        for n in (15, 30):
+            ex.pack_start(btn(f"+{n} min", lambda n=n: self.pcall("bonus", n, self.parent_after)), False, False, 0)
+        if r.get("bonus"):
+            ex.pack_start(btn("Remove extra", lambda: self.pcall("bonus", 0, self.parent_after)), False, False, 0)
+        b.pack_start(ex, False, False, 0)
+        h = r["hours"]
+        b.pack_start(lab("Bedtime (allowed hours, 24-hour clock)", "h"), False, False, 0)
+        en = Gtk.CheckButton(label="Only allow Firefox between these times")
+        en.set_active(h["enabled"])
+        ap = Gtk.CheckButton(label="Outside these times also close games and other apps")
+        ap.set_active(h["apps"])
+        tr = box(HZ, 8)
+        st, ed = entry("07:00"), entry("20:00")
+        st.set_text(h["start"])
+        ed.set_text(h["end"])
+        for w in (lab("From"), st, lab("until"), ed):
+            tr.pack_start(w, False, False, 0)
+        for w in (en, ap, tr):
+            b.pack_start(w, False, False, 0)
+        b.pack_start(btn("Save bedtime", lambda: self.pcall("hours", {"enabled": en.get_active(), "apps": ap.get_active(),
+                                                                       "start": st.get_text().strip(), "end": ed.get_text().strip()}, self.parent_after)), False, False, 0)
+        return b
+
+    def ptab_sites(self, r):
+        b = box(V, 8)
+        b.set_border_width(8)
+        for title, key, add_a, rm_a, label in (
+                ("Allowed websites (the built-in kids list is always allowed)", "sites", "add", "remove", "Allow this website"),
+                ("Blocked websites (blocked even if they are on a list above)", "blocked", "block", "unblock", "Block this website")):
+            b.pack_start(lab(title, "h"), False, False, 0)
+            for s in r[key]:
+                b.pack_start(self.prow(s, lambda s=s, a=rm_a: self.pcall(a, s, self.parent_after)), False, False, 0)
+            new = entry("example.com")
+            b.pack_start(new, False, False, 0)
+            b.pack_start(btn(label, lambda new=new, a=add_a: self.pcall(a, new.get_text(), self.parent_after)), False, False, 0)
+        return b
+
+    def ptab_apps(self, r):
+        b = box(V, 8)
+        b.set_border_width(8)
+        ins = Gtk.CheckButton(label="Child can install apps from the approved kids list")
+        ins.set_active(r["installs"])
+        ins.connect("toggled", lambda w: self.pcall("installs", w.get_active(), self.parent_after))
+        b.pack_start(ins, False, False, 0)
+        b.pack_start(lab("Apps the child can see (untick to hide)", "h"), False, False, 0)
+        for a in r["apps"]:
+            c = Gtk.CheckButton(label=a["name"])
+            c.set_active(not a["hidden"])
+            c.connect("toggled", lambda w, i=a["id"]: self.pcall("show" if w.get_active() else "hide", i, self.parent_after))
+            b.pack_start(c, False, False, 0)
+        if not r["apps"]:
+            b.pack_start(lab("No apps found.", "msg"), False, False, 0)
+        return b
+
+    def ptab_limits(self, st, call):
+        """Daily time per app. call(action, value) sends 'applimit_set' / 'applimit_remove' for the current mode."""
+        b = box(V, 8)
+        b.set_border_width(8)
+        b.pack_start(lab("An app closes when its time for the day is used up, and will not open again until tomorrow. 0 minutes blocks it all day.", "msg"), False, False, 0)
+        for x in st["limits"]:
+            b.pack_start(self.prow(f"{x['name']}: {x['used']} of {x['min']} min used today", lambda i=x["id"]: call("applimit_remove", i)), False, False, 0)
+        if not st["limits"]:
+            b.pack_start(lab("No app limits yet.", "msg"), False, False, 0)
+        b.pack_start(lab("Add a limit", "h"), False, False, 0)
+        combo = Gtk.ComboBoxText()
+        for c in st["choices"]:
+            combo.append(c["id"], c["name"])
+        if st["choices"]:
+            combo.set_active(0)
+        spin = Gtk.SpinButton.new_with_range(0, 600, 5)
+        spin.set_value(30)
+        b.pack_start(combo, False, False, 0)
+        b.pack_start(lab("Minutes per day"), False, False, 0)
+        b.pack_start(spin, False, False, 0)
+        b.pack_start(btn("Set limit", lambda: combo.get_active_id() and call("applimit_set", {"id": combo.get_active_id(), "min": spin.get_value_as_int()})), False, False, 0)
+        return b
+
+    def work_call(self, action, value):
+        pw = self.ppw
+        bg(lambda: api("/api/applimits", password=pw, action=action.split("_")[1], value=value), self.work_after)
+
+    def work_show(self, r):
+        clear(self.pbody)
+        self.pbody.pack_start(self.ptab_limits(r, self.work_call), False, False, 0)
+        self.pbody.show_all()
+
+    def work_after(self, r):
+        if r and r.get("ok"):
+            self.work_show(r)
+        else:
+            self.say("That did not work. Pick an app and try again.")
+
+    def ptab_activity(self, r):
+        b = box(V, 8)
+        b.set_border_width(8)
+        act = self.pact
+        b.pack_start(btn("Refresh", lambda: self.pcall("activity", None, self.activity_done)), False, False, 0)
+        if not act or not act.get("available"):
+            b.pack_start(lab("No activity recorded yet today.", "msg"), False, False, 0)
+            return b
+        b.pack_start(lab("Websites visited today (connections per site)", "h"), False, False, 0)
+        for v in act["visited"] or [{"host": "None yet", "n": ""}]:
+            b.pack_start(lab(f"{v['host']}   {v['n']}", "msg", False), False, False, 0)
+        b.pack_start(lab("Blocked today", "h"), False, False, 0)
+        for v in act["blocked"] or [{"host": "Nothing was blocked", "n": ""}]:
+            b.pack_start(lab(f"{v['host']}   {v['n']}", "msg", False), False, False, 0)
+        return b
+
+    def activity_done(self, r):
+        if r and r.get("ok"):
+            self.pact = r.get("activity")
+            self.parent_show(r)
+
+    def parent_after(self, r):
+        if r and r.get("ok"):
+            self.apply_mode()
+            self.parent_show(r)
+        else:
+            self.say("That did not work. Check the value and try again.")
+
+    # ---------- start ----------
+    def start(self):
+        def got(r):
+            if not r or "mode" not in r:
+                return GLib.timeout_add_seconds(1, lambda: (self.start(), False)[1]) and None
+            self.info.update(name=r.get("name") or "", mode=r.get("mode", "work"), live=bool(r.get("live")))
+            self.who.set_text(self.info["name"])
+            self.apply_mode()
+            self.go("lock" if self.info["name"] else "setup")
+            if os.environ.get("XSHELL_AUTOUNLOCK") and self.info["name"]:
+                self.unlock()
+            if os.environ.get("XSHELL_PANEL"):
+                GLib.timeout_add(900, lambda: (self.open_panel(os.environ["XSHELL_PANEL"]), False)[1])
+        bg(lambda: api("/api/account"), got)
+        GLib.timeout_add_seconds(30, self.edu_tick)
+        bg(lambda: api("/api/prefs"), lambda p: p and isinstance(p.get("wallpaper"), int) and self.set_wall_local(p["wallpaper"]))
+        if os.environ.get("XSHELL_SHOT"):
+            GLib.timeout_add(4500, self.shot)
+
+    def set_wall_local(self, i):
+        self.wall = i
+        self.apply_css()
+
+    def shot(self):
+        w = self.get_window()
+        pb = Gdk.pixbuf_get_from_window(w, 0, 0, w.get_width(), w.get_height())
+        pb.savev(os.environ["XSHELL_SHOT"], "png", [], [])
+        Gtk.main_quit()
+        return False
+
+
+def main():
+    GLib.set_prgname("xshell")
+    win = Shell()
+    win.show_all()
+    win.go("lock")
+    win.start()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()
